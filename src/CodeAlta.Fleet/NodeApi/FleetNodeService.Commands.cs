@@ -122,8 +122,22 @@ public sealed partial class FleetNodeService
 
     // The worktree a new session of a project works in: one of its own in a git repository, so that the sessions of the
     // machine never share a checkout; none could be made, the session is not created.
+    // Only explicitly registered, operator-provisioned checkouts opt into shared checkout mode.
+    private static bool UsesExistingCheckout(ProjectDescriptor? project)
+        => project?.ProjectPath is { Length: > 0 } path
+            && Environment.GetEnvironmentVariable("CODEALTA_FLEET_EXISTING_CHECKOUTS") is { Length: > 0 } allowed
+            && allowed.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Contains(path, StringComparer.Ordinal);
+
     private async Task<FleetSessionWorktree> PrepareWorktreeAsync(ProjectDescriptor? project, string sessionId)
     {
+        if (UsesExistingCheckout(project))
+        {
+            if (!Directory.Exists(project!.ProjectPath))
+                throw new FleetException(FleetNodeErrorCodes.Unavailable, null, $"The registered checkout '{project.ProjectPath}' is unavailable.");
+            return FleetSessionWorktree.None;
+        }
+
         var worktree = await _worktrees.PrepareAsync(project, CancellationToken.None).ConfigureAwait(false);
         if (worktree.Problem is not { } problem) return worktree;
         _host.RuntimeService.SetDisabledToolPatterns(sessionId, null);
@@ -144,6 +158,7 @@ public sealed partial class FleetNodeService
         var project = await _host.ProjectCatalog.GetByIdAsync(projectId).ConfigureAwait(false);
         if (project is null || project.Archived || !Directory.Exists(project.ProjectPath))
             throw new FleetException(FleetNodeErrorCodes.Unavailable, null, $"The node has no project '{projectId}' any more.");
+        if (string.IsNullOrEmpty(session.WorktreeDirectory) && UsesExistingCheckout(project)) return session;
         var kept = _worktreeCleanup.KeptBranch(session.SessionId);
         var worktree = await _worktrees.PrepareAsync(project, kept, CancellationToken.None).ConfigureAwait(false);
         // A kept branch that is gone meanwhile: the session goes on from the checkout.

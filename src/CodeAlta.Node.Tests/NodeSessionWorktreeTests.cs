@@ -43,6 +43,44 @@ public sealed class NodeSessionWorktreeTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
+    public async Task ExplicitlyRegisteredTrialProject_StaysInItsCheckout()
+    {
+        const string setting = "CODEALTA_FLEET_EXISTING_CHECKOUTS";
+        var previous = Environment.GetEnvironmentVariable(setting);
+        var token = TestContext.CancellationToken;
+        await using var fixture = await MoveFixture.StartAsync(token);
+        try
+        {
+            Environment.SetEnvironmentVariable(setting, fixture.NodeProject);
+            var configDirectory = Path.Combine(fixture.NodeProject, ".alta");
+            Directory.CreateDirectory(configDirectory);
+            File.WriteAllText(Path.Combine(configDirectory, "config.toml"), "[env]\nTRIAL_CHECKOUT = \"named-slot\"\n");
+            var environment = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reply = ScriptedNodeProvider.WaitThenReply(Task.CompletedTask, "Done.");
+            fixture.NodeProvider.Turns.Enqueue((request, cancellationToken) =>
+            {
+                environment.TrySetResult(request.Environment?.Variables.FirstOrDefault(variable => variable.Key == "TRIAL_CHECKOUT").Value);
+                return reply(request, cancellationToken);
+            });
+            await using var client = await fixture.ConnectAsync(DevicePermissions.View | DevicePermissions.Drive | DevicePermissions.Start, token);
+            var session = await client.CreateSessionAsync(new FleetCreateSessionParams(fixture.NodeProjectId, Title: "Trial"), cancellationToken: token);
+            var runtime = fixture.Node.Host.RuntimeService;
+            Assert.IsNull((await runtime.TryGetRecoverableSessionAsync(session.SessionId, token))!.WorktreeDirectory);
+
+            Assert.AreEqual("accepted", (await client.SendAsync(session.SessionId, "Probe checkout.", cancellationToken: token)).Status);
+            await fixture.WaitIdleOnNodeAsync(client, session.SessionId, token);
+            Assert.AreEqual(fixture.NodeProject, fixture.NodeProvider.LastWorkingDirectory);
+            Assert.AreEqual("named-slot", await environment.Task.WithinAsync(TestTime.Seconds(30), token));
+            Assert.IsNull((await runtime.TryGetRecoverableSessionAsync(session.SessionId, token))!.WorktreeDirectory);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(setting, previous);
+        }
+    }
+
+    [TestMethod]
     public async Task AProjectInNoRepository_IsWorkedInWhereItIs()
     {
         using var root = new NodeTestRoot();
